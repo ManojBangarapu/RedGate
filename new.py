@@ -1,4 +1,3 @@
-# app.py
 import os
 import sqlite3
 import certifi
@@ -11,20 +10,16 @@ from flask import Flask, render_template, request, jsonify
 from flask_cors import CORS
 from sqlalchemy import create_engine, inspect, text
 from urllib3.exceptions import InsecureRequestWarning
-import openai
-import re 
 from dotenv import load_dotenv
+import re
 
 # ─── CONFIG & LOGGING ─────────────────────────────────────────────────────────
 logger = logging.getLogger(__name__)
-BASE_DIR   = os.path.dirname(__file__)
-CONFIG_DB  = os.path.join(BASE_DIR, "sample.db")  # only used if the file already exists
+BASE_DIR = os.path.dirname(__file__)
+CONFIG_DB = os.path.join(BASE_DIR, "sample.db")
 
-# Fallback MSSQL server from your SSMS screenshot. Code prefers env/config first.
-# DEFAULT_MSSQL_SERVER = r"2S3Q7R3\MSSQLSERVER1"
-
+# Fallback MSSQL server
 DEFAULT_MSSQL_SERVER = r"DESKTOP-GSJB5GJ"
-
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
 warnings.filterwarnings("ignore", category=InsecureRequestWarning)
@@ -32,25 +27,15 @@ warnings.filterwarnings("ignore", category=InsecureRequestWarning)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load env (optional)
+# Load env
 load_dotenv("ATT92742.env")
 
-# Note: startup no longer creates/initializes any local DB files or config entries.
-# Configuration is read from environment variables first; if sample.db exists, we may read from it (read-only).
-
-
 def get_config_value(key: str) -> str | None:
-    """
-    Read configuration value from environment first.
-    If not present and sample.db exists, read from its config table (read-only).
-    Do NOT create or modify sample.db here.
-    """
-    # 1) environment variable (highest priority)
+    """Read configuration from env or sample.db"""
     val = os.getenv(key)
     if val is not None and val != "":
         return val
 
-    # 2) sample.db (only if file exists) - read-only
     if os.path.exists(CONFIG_DB):
         try:
             conn = sqlite3.connect(CONFIG_DB)
@@ -62,137 +47,179 @@ def get_config_value(key: str) -> str | None:
         except Exception as e:
             logger.debug(f"Failed to read {key} from sample.db: {e}")
             return None
-
-    # 3) not found
     return None
 
-
 def get_db_mode() -> str:
-    # priority: env -> sample.db (if present) -> default mssql
     return (get_config_value("DB_MODE") or "mssql").lower()
-
 
 # ─── FLASK SETUP ───────────────────────────────────────────────────────────────
 app = Flask(__name__, template_folder="templates", static_folder="static")
 CORS(app)
 
-
-# ─── SAFE IDENTIFIERS (basic check to avoid injection in identifiers) ──────────
-def _safe_identifier(name: str) -> str:
-    """
-    Allow only basic alphanumeric + underscore characters for table/database names.
-    Raises ValueError for anything unsafe.
-    """
-    # if not name or not re.match(r'^[A-Za-z0-9_]+$', name):
-    #     raise ValueError("Invalid identifier. Only A-Z, a-z, 0-9 and underscore allowed.")
-    return name
-
-
-def _build_mssql_conn_str(db_name: str | None = None) -> str:
-    """
-    Build a SQLAlchemy pyodbc connection string for MSSQL.
-    Prefers environment variables; if missing falls back to DEFAULT_MSSQL_SERVER.
-    """
+# ─── DATABASE CONNECTION ───────────────────────────────────────────────────────
+def build_mssql_conn_str(db_name: str | None = None) -> str:
+    """Build SQLAlchemy connection string for MSSQL"""
     server = get_config_value("MSSQL_SERVER") or DEFAULT_MSSQL_SERVER
     default_db = db_name or (get_config_value("MSSQL_DB") or "master")
     user = get_config_value("MSSQL_USER") or None
-    pwd  = get_config_value("MSSQL_PASS") or None
-
-    # Optional driver override
+    pwd = get_config_value("MSSQL_PASS") or None
     driver_name = get_config_value("MSSQL_DRIVER") or "ODBC Driver 17 for SQL Server"
 
     if user and pwd:
-        odbc_str = (
-            f"DRIVER={{{driver_name}}};"
-            f"SERVER={server};DATABASE={default_db};UID={user};PWD={pwd};"
-        )
+        odbc_str = f"DRIVER={{{driver_name}}};SERVER={server};DATABASE={default_db};UID={user};PWD={pwd};"
     else:
-        odbc_str = (
-            f"DRIVER={{{driver_name}}};"
-            f"SERVER={server};DATABASE={default_db};Trusted_Connection=yes;"
-        )
+        odbc_str = f"DRIVER={{{driver_name}}};SERVER={server};DATABASE={default_db};Trusted_Connection=yes;"
 
     return "mssql+pyodbc:///?odbc_connect=" + quote_plus(odbc_str)
 
-
-def connect_to_server(db_name: str | None = None):
-    """
-    Returns a SQLAlchemy engine:
-      - mssql mode -> engine connected to MSSQL server 'master' (or configured default DB)
-      - sqlite fallback -> engine pointed at existing CONFIG_DB (only if present)
-    No database creation or modification is performed here.
-    """
-    mode = get_db_mode()
-    if mode == "mssql":      
-        
-        conn_str = _build_mssql_conn_str(db_name)
-        
-        engine = create_engine(conn_str, pool_timeout=30, pool_recycle=3600)
-        # basic smoke test
-        try:
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
-        except Exception as e:
-            logger.error(f"MS SQL connect test failed: {e}")
-            raise
-        logger.info(f"Connected to MSSQL server { (get_config_value('MSSQL_SERVER') or DEFAULT_MSSQL_SERVER) } (db=master)")
-        return engine
-
-    # sqlite fallback only if file exists
-    if os.path.exists(CONFIG_DB):
-        uri = f"sqlite:///{CONFIG_DB}"
-        engine = create_engine(uri, connect_args={"check_same_thread": False})
-        return engine
-
-    raise RuntimeError("No valid database configuration found (DB_MODE not 'mssql' and sample.db missing)")
-
-
 def connect_to_database(db_name: str):
-    """
-    Return engine to a specific database name:
-      - mssql: returns engine targetting the requested database name on the server
-      - sqlite: returns engine if CONFIG_DB exists
-    """
+    """Return engine to a specific database"""
     mode = get_db_mode()
     if mode == "mssql":
-        _safe_identifier(db_name)
-        conn_str = _build_mssql_conn_str(db_name)
+        conn_str = build_mssql_conn_str(db_name)
         engine = create_engine(conn_str, pool_timeout=30, pool_recycle=3600)
         try:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
         except Exception as e:
-            logger.error(f"MS SQL connect to DB '{db_name}' failed: {e}")
+            logger.error(f"MSSQL connect to DB '{db_name}' failed: {e}")
             raise
         logger.info(f"Connected to MSSQL database: {db_name}")
         return engine
 
-    # sqlite fallback only if file exists
     if os.path.exists(CONFIG_DB):
-        return connect_to_server()
+        uri = f"sqlite:///{CONFIG_DB}"
+        return create_engine(uri, connect_args={"check_same_thread": False})
 
     raise RuntimeError("SQLite DB not found and DB_MODE is not mssql.")
 
- 
+# ─── TABLE EXTRACTION FUNCTIONS ────────────────────────────────────────────────
+
+def extract_tables_from_prompt(prompt: str) -> tuple:
+    """
+    Extract source and target tables from validation prompt
+    Handles formats like: 
+    - "For source table dbo.department and target table dbo.employee1"
+    - "source table dbo.orders and target table dbo.order1"
+    - "validate count for source table X and target table Y"
+    """
+    # Try pattern: "source table X and target table Y"
+    source_match = re.search(
+        r'source\s+table\s+([a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)', 
+        prompt, 
+        re.IGNORECASE
+    )
+    target_match = re.search(
+        r'target\s+table\s+([a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)', 
+        prompt, 
+        re.IGNORECASE
+    )
+    
+    source_table = source_match.group(1) if source_match else None
+    target_table = target_match.group(1) if target_match else None
+    
+    logger.info(f"Extracted - Source: {source_table}, Target: {target_table}")
+    
+    return source_table, target_table
+
+def extract_where_conditions(prompt: str) -> str:
+    """
+    Extract WHERE conditions from prompt
+    Examples:
+    - "where status = 'Active'" → "status = 'Active'"
+    - "where created_date > '2024-01-01'" → "created_date > '2024-01-01'"
+    """
+    where_match = re.search(
+        r'where\s+(.+?)(?:\s+and\s+target|\s+for\s+source|$)', 
+        prompt, 
+        re.IGNORECASE
+    )
+    
+    if where_match:
+        condition = where_match.group(1).strip()
+        logger.info(f"Extracted WHERE condition: {condition}")
+        return condition
+    
+    return None
+
+# ─── SQL BUILDER ───────────────────────────────────────────────────────────────
+
+def build_count_sql(
+    database: str,
+    table: str,
+    where_condition: str = None,
+    distinct_column: str = None
+) -> str:
+    """
+    Build COUNT SQL query (supports COUNT(*) and COUNT(DISTINCT column))
+
+    Args:
+        database: Database name (e.g., "gen_ai")
+        table: Table name with schema (e.g., "dbo.department")
+        where_condition: Optional WHERE clause (e.g., "status = 'Active'")
+        distinct_column: Optional column for DISTINCT count (e.g., "department")
+
+    Returns:
+        SQL query string
+    """
+
+    if distinct_column:
+        sql = f"""
+            SELECT COUNT(DISTINCT {distinct_column}) AS row_count
+            FROM {database}.{table}
+        """
+    else:
+        sql = f"""
+            SELECT COUNT(*) AS row_count
+            FROM {database}.{table}
+        """
+
+    if where_condition:
+        sql += f" WHERE {where_condition}"
+
+    sql = sql.strip()
+    logger.info(f"Built SQL: {sql}")
+    return sql
+
+
+def execute_count_query(engine, sql: str) -> int:
+    """
+    Execute SQL and return count result
+    
+    Args:
+        engine: SQLAlchemy engine
+        sql: SQL query string
+    
+    Returns:
+        Count as integer
+    """
+    try:
+        with engine.connect() as conn:
+            result = conn.execute(text(sql))
+            row = result.fetchone()
+            count = int(row[0]) if row and row[0] is not None else 0
+            logger.info(f"Query result: {count}")
+            return count
+    except Exception as e:
+        logger.error(f"SQL execution failed: {e}\nSQL: {sql}")
+        raise
+
 # ─── ROUTES ────────────────────────────────────────────────────────────────────
+
 @app.route("/")
 def index():
     try:
         return render_template("index.html")
     except Exception:
-        return "Row count validation API is running."
-
+        return "Row Count Validation API is running."
 
 @app.route("/api/databases", methods=["GET"])
-def get_databases_endpoint():
-    """
-    For mssql mode: return server databases.
-    For sqlite fallback: return filename as logical DB.
-    """
+def get_databases():
+    """Get list of databases"""
     try:
         mode = get_db_mode()
         if mode == "mssql":
-            engine = connect_to_server()
+            engine = connect_to_database("master")
             query = "SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0"
             with engine.connect() as conn:
                 df = pd.read_sql(query, conn)
@@ -203,37 +230,30 @@ def get_databases_endpoint():
         logger.error(f"Error fetching databases: {e}")
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/tables", methods=["POST"])
-def get_tables_endpoint():
-    """
-    For mssql: given a database name (posted), return its table names.
-    For sqlite fallback: list tables from sqlite_master (only if file exists).
-    """
+def get_tables():
+    """Get list of tables in a database"""
     try:
         data = request.get_json()
-        if not data or "database" not in data:
-            return jsonify({"error": "Database name is required"}), 400
-
+        db = data.get("database")
+        if not db:
+            return jsonify({"error": "Database name required"}), 400
+        
         mode = get_db_mode()
-        posted_db = data["database"]
-
         if mode == "mssql":
-            engine = connect_to_database(posted_db)
+            engine = connect_to_database(db)
             inspector = inspect(engine)
-            # Get all schemas
-            schemas = inspector.get_schema_names()
-            # Fetch tables for each schema
-            all_tables = []
-            for schema in schemas:
+            
+            tables = []
+            for schema in inspector.get_schema_names():
                 for table in inspector.get_table_names(schema=schema):
-                    all_tables.append(f"{schema}.{table}")
-
-            return jsonify(all_tables)
+                    tables.append(f"{schema}.{table}")
+            
+            return jsonify(tables)
         else:
             if not os.path.exists(CONFIG_DB):
                 return jsonify({"error": "SQLite DB not available"}), 500
-            engine = connect_to_server()
+            engine = connect_to_database(db)
             query = """
               SELECT name
                 FROM sqlite_master
@@ -243,264 +263,244 @@ def get_tables_endpoint():
             """
             df = pd.read_sql(query, engine)
             return jsonify(df["name"].tolist())
-
+            
     except Exception as e:
         logger.error(f"Error fetching tables: {e}")
         return jsonify({"error": str(e)}), 500
 
-
-@app.route("/api/columns", methods=["POST"])
-def get_columns_endpoint():
-    """
-    Given {"table": "<table_name>"} return column list for that table.
-    """
-    try:
-        data = request.get_json()
-        table = data.get("table")
-        if not table:
-            return jsonify({"error": "table is required"}), 400
-        engine = connect_to_server()
-        inspector = inspect(engine)
-        cols = inspector.get_columns(table)
-        return jsonify([c["name"] for c in cols])
-    except Exception as e:
-        logger.error(f"Error fetching columns: {e}")
-        return jsonify({"error": str(e)}), 500
-
-def generate_where_clause(
-    prompt: str,
-    source_db: str,
-    source_table: str,
-    source_col
-    
-) -> str:
-    """
-    Generate a dynamic, type-safe SQL WHERE clause.
-    Handles:
-    - 'any column' with type-safe IN clauses
-    - BETWEEN conditions
-    - String/date vs numeric type handling
-    - GPT fallback for complex free-form conditions
-    """
-
-    try:
-        # -------- GPT fallback for complex prompts -------- #
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            logger.debug("OPENAI_API_KEY not found. Using fallback WHERE 1=1.")
-            return "WHERE 1=1"
-
-        openai.api_key = api_key
-
-        system_prompt = "You are an expert SQL assistant."
-        
-        user_prompt = f"""
-        Generate ONLY a valid SQL query (no explanation, no code fences, no extra text) that returns the row count for the specified table.
-        - The query MUST start with: SELECT COUNT(*) AS row_count FROM {source_db}.{source_table}
-        - If a filtering condition can be inferred from the user's natural-language condition, include a WHERE clause. If the condition is ambiguous or cannot be interpreted, use: WHERE 1=1
-        - Use these inputs only: source_db: {source_db}, source_table: {source_table}, source_columns: {', '.join([col['name'] for col in source_col])}
-        - If the user says "any column" (or similar), match across ALL source_columns joined with OR and wrapped in parentheses.
-        - Do NOT reference columns not present in source_columns; ignore unknown column names.
-        - Translate common NL patterns:
-        - "between A and B" → `col BETWEEN A AND B`
-        - comma-separated lists or "in (a, b, c)" → `col IN (v1, v2, ...)`
-        - "starts with X" → `col LIKE 'X%'`
-        - "ends with X" → `col LIKE '%X'`
-        - "contains X" → `col LIKE '%X%'`
-        - "is null" / "is not null" → `col IS NULL` / `col IS NOT NULL`
-        - comparisons (>, <, >=, <=, =, !=) → use standard SQL operators
-        - Literals:
-        - Wrap string and date values in single quotes, escaping single quotes by doubling them.
-        - Do NOT quote numeric or boolean literals.
-        - Assume common date format YYYY-MM-DD if ambiguous; wrap in quotes.
-        - Case-insensitive requests: use LOWER(column) and lower the literal (e.g., `LOWER(col) LIKE '%x%'`).
-        - When combining OR conditions, group them with parentheses: `(colA = 'x' OR colB = 'x')`.
-        - Output should be a properly formatted multi-line SQL statement (line breaks allowed) and end with a single semicolon.
-        - Do NOT include any comments, hints, or metadata—only the SQL statement.
-
-        Examples:
-        User: "status = active and created between 2023-01-01 and 2023-03-31"
-        →
-        SELECT COUNT(*) AS row_count
-        FROM {source_db}.{source_table}
-        WHERE status = 'active' AND created BETWEEN '2023-01-01' AND '2023-03-31';
-
-        User: "any column contains foo and id in (1,2,3)"
-        →
-        SELECT COUNT(*) AS row_count
-        FROM {source_db}.{source_table}
-        WHERE (col1 LIKE '%foo%' OR col2 LIKE '%foo%' OR col3 LIKE '%foo%') AND id IN (1,2,3);
-
-        Now produce the SQL query for this user condition:
-        "{prompt}"
-        """
-
-
-
-        response = openai.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0,
-            max_tokens=200
-        )
-        wc = response.choices[0].message.content.strip()
-        # if not wc.lower().startswith("where"):
-        #     wc = f"WHERE {wc}"
-
-        # Remove unsupported table prefixes
-        wc = re.sub(r'\b(source|target)\.', '', wc, flags=re.IGNORECASE)
-        print("Generated Query:", wc)
-        return wc
-
-    except Exception as e:
-        print(f"generate_where_clause error: {e}")
-        return "WHERE 1=1"
-
-def get_row_count(engine, table_name, where_clause):
-    """
-    Use DB-specific quoting for table name:
-      - mssql : [table]
-      - sqlite: "table"
-    """
-    mode = get_db_mode()
-    _safe_identifier(table_name)
-    if mode == "mssql":
-        q = where_clause
-    else:
-        q = where_clause
-    with engine.connect() as conn:
-        result = conn.execute(text(q))
-        val = result.scalar()
-        return int(val or 0)
-
-def generate_simple_summary(source_count, target_count, is_anomaly):
-    if source_count == target_count:
-        return f"Perfect match: both have {source_count} rows."
-    diff = abs(source_count - target_count)
-    pct = (diff / max(source_count, target_count)) * 100 if max(source_count, target_count) else 0
-    status = "significant discrepancy" if pct > 5 else "minor difference"
-    anomaly = " Possible anomaly." if is_anomaly else ""
-    return f"Row count mismatch: {diff} rows difference ({pct:.1f}% {status}).{anomaly}"
-
-
-def generate_summary(source_count, target_count, source_query,target_query):
-    """
-    Uses OpenAI GPT-4o-mini to generate a data quality summary.
-    Falls back to generate_simple_summary if API key not set or error occurs.
-    """
-    try:
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            logger.debug("OPENAI_API_KEY not found. Using fallback summary.")
-            return generate_simple_summary(source_count, target_count)
-
-        openai.api_key = api_key
-
-        system_prompt = "You are a data quality analyst. Write clear, concise summaries for data engineering reports."
-        user_prompt = f"""
-        Analyze the following row count validation details and write a clear 4–5 sentence summary for a data engineering report:
-
-        - Source Row Count: {source_count}
-        - Target Row Count: {target_count}
-        - Filter Applied (Source Query): {source_query}
-        - Filter Applied (target Query): {target_query}
-        """
-
-        response = openai.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0,
-            max_tokens=250
-        )
-
-        summary = response.choices[0].message.content.strip()
-        return summary
-
-    except Exception as e:
-        logger.error(f"OpenAI GPT summary error: {e}")
-        return generate_simple_summary(source_count, target_count)
-
-def split_schema_table(full_table_name):
-    if '.' in full_table_name:
-        parts = full_table_name.split('.', 1)
-        return parts[0], parts[1]  # schema, table
-    else:
-        return 'dbo', full_table_name
-
-# ─── VALIDATE ENDPOINT ─────────────────────────────────────────────────────────
 @app.route("/api/validate", methods=["POST"])
 def validate():
+    """
+    Row count validation endpoint
+    
+    Request body:
+    {
+        "source_db": "gen_ai",
+        "target_db": "general_ai", 
+        "prompt": "For source table dbo.department and target table dbo.employee1 validate count"
+    }
+    
+    Response:
+    {
+        "result": {
+            "source_table": "dbo.department",
+            "target_table": "dbo.employee1",
+            "source_count": 10,
+            "target_count": 15,
+            "match": false,
+            "status": "FAIL",
+            "difference": 5,
+            "source_sql": "SELECT COUNT(*) FROM gen_ai.dbo.department",
+            "target_sql": "SELECT COUNT(*) FROM general_ai.dbo.employee1"
+        }
+    }
+    """
     try:
         data = request.get_json()
-        for field in ['source_db', 'target_db', 'source_table', 'target_table', 'prompt']:
-            if not data.get(field):
-                return jsonify({"error": f"Missing field: {field}"}), 400
+        
+        # Support both formats: source_db/sourcedb
+        source_db = data.get("source_db") or data.get("sourcedb")
+        target_db = data.get("target_db") or data.get("targetdb")
+        prompt = data.get("prompt")
+        
+        logger.info(f"=== Validation Request ===")
+        logger.info(f"Source DB: {source_db}")
+        logger.info(f"Target DB: {target_db}")
+        logger.info(f"Prompt: {prompt}")
+        
+        # Validate inputs
+        if not all([source_db, target_db, prompt]):
+            return jsonify({
+                "error": "Missing required fields",
+                "required": ["source_db", "target_db", "prompt"],
+                "received": {"source_db": source_db, "target_db": target_db, "prompt": prompt}
+            }), 400
 
-        source_db = data['source_db']
-        target_db = data['target_db']
-        source_table = data['source_table']
-        target_table = data['target_table']
-        prompt = data['prompt']
-
-        # --- Split schema and table ---
-        source_schema, source_table_name = split_schema_table(source_table)
-        target_schema, target_table_name = split_schema_table(target_table)
-
-        # --- Get source columns ---
-        engine = connect_to_server(source_db)
-        inspector = inspect(engine)
-        source_cols = inspector.get_columns(source_table_name, schema=source_schema)
-        Source_SQL_Query = generate_where_clause(prompt, source_db, source_table,source_cols)
-        src_engine = connect_to_database(source_db) 
-        src_count = get_row_count(src_engine, source_table, Source_SQL_Query)
-        print("source values",source_db,source_table, Source_SQL_Query)
-        print("source count",src_count)
-        # --- Get target columns ---
-        engine = connect_to_server(target_db)
-        inspector = inspect(engine)
-        target_cols = inspector.get_columns(target_table_name, schema=target_schema)
-        Target_SQL_Query = generate_where_clause(prompt, target_db, target_table,target_cols)
-        tgt_engine = connect_to_database(target_db)
-        tgt_count = get_row_count(tgt_engine, target_table, Target_SQL_Query)
-        print("target values",target_db,target_table, Target_SQL_Query)
-        print("target count",tgt_count)
-
-        summary = generate_summary(src_count, tgt_count, Source_SQL_Query,Target_SQL_Query)
-
-        return jsonify({
+        # Extract source and target tables from prompt
+        source_table, target_table = extract_tables_from_prompt(prompt)
+        
+        if not source_table or not target_table:
+            return jsonify({
+                "error": "Could not extract source and target tables from prompt",
+                "prompt": prompt,
+                "hint": "Use format: 'For source table dbo.table1 and target table dbo.table2 validate count'"
+            }), 400
+        
+        # Extract WHERE conditions (optional)
+        where_condition = extract_where_conditions(prompt)
+        
+        # Connect to databases
+        try:
+            src_engine = connect_to_database(source_db)
+            tgt_engine = connect_to_database(target_db)
+        except Exception as e:
+            return jsonify({
+                "error": f"Database connection failed: {str(e)}",
+                "source_db": source_db,
+                "target_db": target_db
+            }), 500
+        
+        # Build SQL queries
+        src_sql = build_count_sql(source_db, source_table, where_condition)
+        tgt_sql = build_count_sql(target_db, target_table, where_condition)
+        
+        # Execute queries
+        try:
+            src_count = execute_count_query(src_engine, src_sql)
+            tgt_count = execute_count_query(tgt_engine, tgt_sql)
+        except Exception as e:
+            return jsonify({
+                "error": f"Query execution failed: {str(e)}",
+                "source_sql": src_sql,
+                "target_sql": tgt_sql,
+                "traceback": traceback.format_exc()
+            }), 500
+        
+        # Prepare result
+        match = src_count == tgt_count
+        difference = abs(src_count - tgt_count)
+        
+        result = {
+            "source_table": source_table,
+            "target_table": target_table,
             "source_count": src_count,
             "target_count": tgt_count,
-            "Source_Query": Source_SQL_Query,
-            "target_Query": Target_SQL_Query,
-
-            "summary": summary
-        })
-
+            "match": match,
+            "status": "PASS" if match else "FAIL",
+            "difference": difference,
+            "source_sql": src_sql,
+            "target_sql": tgt_sql,
+            "where_condition": where_condition
+        }
+        
+        logger.info(f"=== Validation Result ===")
+        logger.info(f"Source Count: {src_count}")
+        logger.info(f"Target Count: {tgt_count}")
+        logger.info(f"Status: {result['status']}")
+        
+        return jsonify({"result": result})
+        
     except Exception as e:
-        logger.error(traceback.format_exc())
-        return jsonify({"error": f"Validation failed: {str(e)}"}), 500
+        logger.error(f"Validation error: {traceback.format_exc()}")
+        return jsonify({
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+            "type": type(e).__name__
+        }), 500
 
+@app.route("/api/validate/batch", methods=["POST"])
+def validate_batch():
+    """
+    Batch validation endpoint - handles multiple validation rules
+    
+    Request body:
+    {
+        "source_db": "gen_ai",
+        "target_db": "general_ai",
+        "rules": [
+            "For source table dbo.department and target table dbo.department1 validate count",
+            "For source table dbo.employees and target table dbo.employee1 validate count",
+            "For source table dbo.orders and target table dbo.order1 validate count where status = 'Active'"
+        ]
+    }
+    """
+    try:
+        data = request.get_json()
+        source_db = data.get("source_db") or data.get("sourcedb")
+        target_db = data.get("target_db") or data.get("targetdb")
+        rules = data.get("rules", [])
+        
+        if not all([source_db, target_db, rules]):
+            return jsonify({"error": "source_db, target_db, and rules are required"}), 400
+        
+        logger.info(f"=== Batch Validation Request ===")
+        logger.info(f"Source DB: {source_db}")
+        logger.info(f"Target DB: {target_db}")
+        logger.info(f"Number of rules: {len(rules)}")
+        
+        results = []
+        
+        for idx, rule_prompt in enumerate(rules, start=1):
+            logger.info(f"Processing rule {idx}/{len(rules)}: {rule_prompt}")
+            
+            try:
+                # Create request for single validation
+                single_request = {
+                    "source_db": source_db,
+                    "target_db": target_db,
+                    "prompt": rule_prompt
+                }
+                
+                # Extract tables
+                source_table, target_table = extract_tables_from_prompt(rule_prompt)
+                
+                if not source_table or not target_table:
+                    results.append({
+                        "rule_index": idx,
+                        "rule": rule_prompt,
+                        "error": "Could not extract tables from prompt"
+                    })
+                    continue
+                
+                # Extract conditions
+                where_condition = extract_where_conditions(rule_prompt)
+                
+                # Connect to databases
+                src_engine = connect_to_database(source_db)
+                tgt_engine = connect_to_database(target_db)
+                
+                # Build and execute queries
+                src_sql = build_count_sql(source_db, source_table, where_condition)
+                tgt_sql = build_count_sql(target_db, target_table, where_condition)
+                
+                src_count = execute_count_query(src_engine, src_sql)
+                tgt_count = execute_count_query(tgt_engine, tgt_sql)
+                
+                # Prepare result
+                match = src_count == tgt_count
+                
+                results.append({
+                    "rule_index": idx,
+                    "rule": rule_prompt,
+                    "source_table": source_table,
+                    "target_table": target_table,
+                    "source_count": src_count,
+                    "target_count": tgt_count,
+                    "match": match,
+                    "status": "PASS" if match else "FAIL",
+                    "difference": abs(src_count - tgt_count),
+                    "source_sql": src_sql,
+                    "target_sql": tgt_sql
+                })
+                
+            except Exception as e:
+                logger.error(f"Error processing rule {idx}: {e}")
+                results.append({
+                    "rule_index": idx,
+                    "rule": rule_prompt,
+                    "error": str(e)
+                })
+        
+        # Summary
+        total = len(results)
+        passed = sum(1 for r in results if r.get("status") == "PASS")
+        failed = sum(1 for r in results if r.get("status") == "FAIL")
+        errors = sum(1 for r in results if "error" in r)
+        
+        return jsonify({
+            "summary": {
+                "total": total,
+                "passed": passed,
+                "failed": failed,
+                "errors": errors
+            },
+            "results": results
+        })
+        
+    except Exception as e:
+        logger.error(f"Batch validation error: {e}")
+        return jsonify({"error": str(e), "traceback": traceback.format_exc()}), 500
 
-# ─── ERROR HANDLERS & MAIN ─────────────────────────────────────────────────────
-@app.errorhandler(404)
-def not_found(error):
-    return jsonify({"error": "Endpoint not found"}), 404
-
-@app.errorhandler(500)
-def internal_error(error):
-    return jsonify({"error": "Internal server error"}), 500
-
-
-if __name__ == '__main__':
-    logger.info(f"Starting app in DB_MODE={get_db_mode()}")
-    # Accept DEFAULT_MSSQL_SERVER as valid fallback:
-    if get_db_mode() == "mssql" and not (get_config_value("MSSQL_SERVER") or DEFAULT_MSSQL_SERVER):
-        print("Please set MSSQL_SERVER in environment if you do not want to use the default fallback server.")
-    else:
-        app.run(debug=True, host='0.0.0.0', port=5000)
+# ─── RUN ──────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=5000)
